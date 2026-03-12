@@ -3,7 +3,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_scatter import scatter_add, scatter_softmax, scatter_max
-from torch_geometric.nn import global_mean_pool, global_max_pool, GlobalAttention
+from torch_geometric.nn import global_mean_pool, global_max_pool
+from torch_geometric.nn.aggr import AttentionalAggregation
 from torch_geometric.data import Data
 
 # Utilities: numerically-stable ops
@@ -247,7 +248,7 @@ class DualHybridStack(nn.Module):
 
 class GHP(nn.Module):
     def __init__(self, in_dim, d_model=128, num_layers=3, n_heads=8, time_dim=32,
-                 n_edge_types=2, dropout=0.1, num_classes=2):
+                 n_edge_types=2, dropout=0.1, num_classes=2, proj_dim=128):
         super().__init__()
         self.input_proj = nn.Sequential(
             nn.Linear(in_dim, d_model),
@@ -257,17 +258,25 @@ class GHP(nn.Module):
         )
         self.gtrans = DualHybridStack(num_layers=num_layers, d_model=d_model, n_heads=n_heads,
                                       time_dim=time_dim, n_edge_types=n_edge_types, dropout=dropout)
-        self.att_pool = GlobalAttention(gate_nn=nn.Sequential(nn.Linear(d_model, 1)))
+        # Use AttentionalAggregation instead of deprecated GlobalAttention
+        self.att_pool = AttentionalAggregation(gate_nn=nn.Sequential(nn.Linear(d_model, 1)))
         self.classifier = nn.Sequential(
             nn.Linear(d_model, d_model),
             nn.GELU(),
             nn.Dropout(dropout),
             nn.Linear(d_model, num_classes)
         )
+        # Contrastive projection head
+        self.proj_head = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(d_model, proj_dim)
+        )
         self.view_weights = nn.Parameter(torch.ones(4))
         self.root_selector = nn.Linear(d_model, 1)
 
-    def forward(self, data: Data):
+    def forward(self, data: Data, return_embedding=False):
         x = data.x
         edge_index = data.edge_index
         edge_time = data.edge_time
@@ -290,4 +299,11 @@ class GHP(nn.Module):
         weights = torch.softmax(self.view_weights, dim=0)
         final = (views * weights.view(1, -1, 1)).sum(dim=1)
         logits = self.classifier(final)
-        return logits
+        
+        if return_embedding:
+            # Return logits, embeddings, and projected embeddings for contrastive learning
+            embeddings = final
+            projected_embeddings = self.proj_head(final)
+            return logits, embeddings, projected_embeddings
+        else:
+            return logits

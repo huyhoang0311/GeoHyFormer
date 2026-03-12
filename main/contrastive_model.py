@@ -3,7 +3,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_scatter import scatter_add, scatter_softmax, scatter_max
-from torch_geometric.nn import global_mean_pool, global_max_pool, GlobalAttention
+from torch_geometric.nn import global_mean_pool, global_max_pool
+from torch_geometric.nn.aggr import AttentionalAggregation
 from torch_geometric.data import Data
 
 # Utilities: numerically-stable ops
@@ -81,31 +82,42 @@ class NTXentLoss(nn.Module):
             pos_mask[:batch_size, batch_size:] = mask
             pos_mask[batch_size:, :batch_size] = mask
             
-            # Positive similarity
+            # Create all-pairs mask for negatives
+            neg_mask = ~(torch.eye(2 * batch_size, dtype=torch.bool, device=device) | pos_mask)
+            
+            # For each sample, extract max similarity with positive, and logsumexp over all samples
             pos_sim = sim_matrix[pos_mask].view(2 * batch_size, 1)
             
-            # Negative similarity (all except self and positive pairs)
-            neg_mask = ~(torch.eye(2 * batch_size, dtype=torch.bool, device=device) | pos_mask)
-            neg_sim = sim_matrix[neg_mask].view(2 * batch_size, -1)
-            
-            # NT-Xent loss
-            logits = torch.cat([pos_sim, neg_sim], dim=1)
-            labels = torch.zeros(2 * batch_size, dtype=torch.long, device=device)
-            loss = F.cross_entropy(logits, labels)
+            # Compute NT-Xent: log(exp(sim_pos) / sum_all(exp(sim)))
+            neg_sum = torch.logsumexp(sim_matrix, dim=1, keepdim=True)
+            loss = -torch.mean(pos_sim - neg_sum)
             
         else:
             # Supervised NT-Xent (with class labels)
             labels = torch.cat([labels, labels], dim=0)  # (2N,)
             
-            # Positive mask: same class (including different views of same sample)
-            mask = torch.eq(labels.unsqueeze(0), labels.unsqueeze(1)).to(device)
-            mask = mask & ~torch.eye(2 * batch_size, dtype=torch.bool, device=device)
+            # Positive mask: same class (excluding self-loops)
+            mask = torch.eq(labels.unsqueeze(0), labels.unsqueeze(1)).float().to(device)
+            mask = mask - torch.eye(2 * batch_size, dtype=torch.float, device=device)
             
-            # Compute loss
-            pos_sim = sim_matrix * mask
-            pos_sum = torch.sum(pos_sim, dim=1, keepdim=True)
-            neg_sum = torch.logsumexp(sim_matrix, dim=1, keepdim=True)
-            loss = -torch.mean(pos_sum - neg_sum)
+            # Compute supervised NT-Xent loss using logsumexp for numerical stability
+            # exp(sim) for all pairs
+            exp_sim = torch.exp(sim_matrix)
+            
+            # Sum of exp(sim) for positive pairs (per sample)
+            pos_sum = torch.sum(mask * exp_sim, dim=1)  # (2N,)
+            
+            # Sum of exp(sim) for all pairs (per sample) 
+            all_sum = torch.sum(exp_sim, dim=1)  # (2N,)
+            
+            # Log probability: log(pos_sum / all_sum)
+            # Add small eps to avoid log(0)
+            eps = 1e-8
+            log_probs = torch.log(torch.clamp(pos_sum, min=eps)) - torch.log(all_sum + eps)
+            
+            # Compute loss only for samples with positive pairs
+            has_positives = (mask.sum(dim=1) > 0).float()
+            loss = -(log_probs * has_positives).sum() / (has_positives.sum() + eps)
         
         return loss
 
@@ -320,7 +332,8 @@ class GHP(nn.Module):
         )
         self.gtrans = DualHybridStack(num_layers=num_layers, d_model=d_model, n_heads=n_heads,
                                       time_dim=time_dim, n_edge_types=n_edge_types, dropout=dropout)
-        self.att_pool = GlobalAttention(gate_nn=nn.Sequential(nn.Linear(d_model, 1)))
+        # Use AttentionalAggregation instead of deprecated GlobalAttention
+        self.att_pool = AttentionalAggregation(gate_nn=nn.Sequential(nn.Linear(d_model, 1)))
         
         # Classification head
         self.classifier = nn.Sequential(

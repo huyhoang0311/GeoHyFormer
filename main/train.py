@@ -7,7 +7,6 @@ from model import GHP
 from utils import train_one_epoch, evaluate
 import os
 import os.path as osp
-from sklearn.metrics import accuracy_score, f1_score
 
 def parse_args():
     p = argparse.ArgumentParser()
@@ -52,41 +51,7 @@ def main():
     save_path = osp.join(save_dir, 'GHP_best.pt')
 
     for epoch in range(1, args.epochs + 1):
-        # Training phase
-        model.train()
-        total_loss = 0.0
-        total = 0
-        y_true = []
-        y_pred = []
-        
-        for data in train_loader:
-            data = data.to(device)
-            optimizer.zero_grad()
-            
-            # Forward pass
-            logits = model(data)
-            
-            # Classification loss
-            loss = criterion(logits, data.y.view(-1))
-            
-            loss.backward()
-            optimizer.step()
-            
-            batch_n = data.y.view(-1).size(0)
-            total_loss += loss.item() * batch_n
-            total += batch_n
-            
-            preds = logits.argmax(dim=-1)
-            y_pred.extend(preds.cpu().tolist())
-            y_true.extend(data.y.view(-1).cpu().tolist())
-        
-        # Calculate training metrics
-        train_loss = total_loss / total if total > 0 else 0.0
-        
-        train_acc = accuracy_score(y_true, y_pred) if len(y_true) > 0 else 0.0
-        train_f1 = f1_score(y_true, y_pred, average='macro', zero_division=0) if len(y_true) > 0 else 0.0
-        train_metrics = {'acc': train_acc, 'f1_macro': train_f1}
-        
+        train_loss, train_metrics = train_one_epoch(model, train_loader, optimizer, criterion, device)
         val_metrics = evaluate(model, val_loader, device)
         test_metrics = evaluate(model, test_loader, device)
 
@@ -104,7 +69,7 @@ def main():
                 'args': vars(args)
             }, save_path)
 
-        print(f"Epoch {epoch:02d} | Train Loss {train_loss:.4f} | Train Acc {train_acc:.4f} | "
+        print(f"Epoch {epoch:02d} | Train Loss {train_loss:.4f} | Train Acc {train_metrics['acc']:.4f} | "
               f"Val Acc {val_metrics['acc']:.4f} | Val F1 {val_metrics['f1_macro']:.4f} | "
               f"Test Acc {test_metrics['acc']:.4f} | Test F1 {test_metrics['f1_macro']:.4f}")
 
